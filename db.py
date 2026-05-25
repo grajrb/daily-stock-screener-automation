@@ -28,6 +28,7 @@ def get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     _create_tables(conn)
+    _migrate_schema(conn)
     return conn
 
 
@@ -139,6 +140,23 @@ def _create_tables(conn: sqlite3.Connection):
     CREATE INDEX IF NOT EXISTS idx_picks_ticker ON picks(ticker);
     CREATE INDEX IF NOT EXISTS idx_sym_cache_type ON symbol_cache(cache_type);
     """)
+
+
+def _migrate_schema(conn: sqlite3.Connection):
+    """Add new columns to existing tables (safe to run multiple times)."""
+    migrations = [
+        "ALTER TABLE picks ADD COLUMN delivery_vol_pct REAL",
+        "ALTER TABLE picks ADD COLUMN pe_ratio REAL",
+        "ALTER TABLE picks ADD COLUMN fo_flag INTEGER DEFAULT 0",
+        "ALTER TABLE picks ADD COLUMN fii_net_activity REAL",
+        "ALTER TABLE picks ADD COLUMN trailing_stop REAL",
+    ]
+    for sql in migrations:
+        try:
+            conn.execute(sql)
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+    conn.commit()
 
 
 # ─── PICKS ────────────────────────────────────────────────────────────────────
