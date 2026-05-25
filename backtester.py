@@ -5,12 +5,19 @@ Checks every open pick against real market data, records outcomes,
 then analyses FAILURES to automatically adjust filter parameters
 so future picks improve over time.
 
+NEW INDIAN MARKET FEATURES:
+- Trailing stop update during portfolio checks
+- Delivery volume % and PE ratio analysis in failure learning
+- F&O segment analysis in failure patterns
+- Market breadth logging
+
 Usage:
     python backtester.py                  # Check all open picks + learn
     python backtester.py --check-only     # Just check picks, no learning
     python backtester.py --learn-only     # Just run learning on existing data
     python backtester.py --report         # Show full performance report
     python backtester.py --reset          # Reset all learned params to defaults
+    python backtester.py --update-trailing # Update trailing stops only
 """
 
 import argparse
@@ -26,6 +33,7 @@ import yfinance as yf
 from tabulate import tabulate
 
 import db
+import indian_market_utils as imu
 
 warnings.filterwarnings("ignore")
 
@@ -48,6 +56,9 @@ WEEKLY_PARAM_BOUNDS = {
     "min_pct_from_52w_low":  (10.0,  40.0,  25.0),
     "target_upside_pct":     (8.0,   25.0,  15.0),
     "min_risk_reward_ratio": (1.5,   4.0,   2.0),
+    # Indian market params
+    "delivery_vol_min_pct":  (30.0, 70.0, 45.0),
+    "max_pe_ratio":          (25.0, 70.0, 50.0),
 }
 
 SWING_PARAM_BOUNDS = {
@@ -70,6 +81,9 @@ SWING_PARAM_BOUNDS = {
     "volume_spike_threshold":   (1.0,  2.5,  1.2),
     "pct_from_52w_high_max":    (5.0,  25.0, 15.0),
     "consolidation_range_pct":  (4.0,  15.0, 8.0),
+    # Indian market params
+    "delivery_vol_min_pct":     (30.0, 70.0, 45.0),
+    "max_pe_ratio":             (25.0, 70.0, 50.0),
 }
 
 
@@ -87,7 +101,7 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
     for p in open_picks:
         ticker = p["ticker"]
         try:
-            hist = yf.Ticker(f"{ticker}.NS").history(period="5d")
+            hist = yf.Ticker(imu.yahoo_ticker(ticker)).history(period="5d")
             if hist.empty:
                 results.append({"ticker": ticker, "status": "NO DATA"})
                 continue
@@ -96,12 +110,15 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
             entry = p["entry_price"]
             target = p["target"]
             sl = p["stop_loss"]
+            trailing_sl = p.get("trailing_stop")
+            effective_sl = max(trailing_sl, sl) if trailing_sl else sl
+
             pnl_pct = round((current / entry - 1) * 100, 2)
             days_held = (datetime.now() - datetime.strptime(p["run_date"], "%Y-%m-%d")).days
 
             # Also get high/low since entry for more detailed tracking
             try:
-                full_hist = yf.Ticker(f"{ticker}.NS").history(start=p["run_date"])
+                full_hist = yf.Ticker(imu.yahoo_ticker(ticker)).history(start=p["run_date"])
                 max_price = float(full_hist["High"].max()) if not full_hist.empty else current
                 min_price = float(full_hist["Low"].min()) if not full_hist.empty else current
             except Exception:
@@ -113,9 +130,15 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
             if current >= target:
                 status = "TARGET_HIT"
                 action = "CLOSED: TARGET HIT"
-            elif current <= sl:
+            elif current <= effective_sl:
                 status = "STOP_LOSS"
                 action = "CLOSED: STOP-LOSS HIT"
+            elif pnl_pct > 10:
+                # Update trailing stop
+                new_trailing = imu.compute_trailing_stop(entry, current)
+                if new_trailing and (not trailing_sl or new_trailing > trailing_sl):
+                    db.update_trailing_stop(conn, p["id"], new_trailing)
+                    action = "Updated trailing stop"
             elif screener_type == "weekly" and days_held > 60:
                 status = "EXPIRED"
                 action = "CLOSED: EXPIRED (>60 days)"
@@ -137,13 +160,14 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
                     "action_taken": action,
                 })
 
+            sl_display = f"{effective_sl:.2f}" + (f" (trail)" if trailing_sl else "")
             results.append({
                 "Ticker": ticker,
                 "Type": screener_type,
                 "Entry": round(entry, 2),
                 "Current": round(current, 2),
                 "Target": round(target, 2),
-                "SL": round(sl, 2),
+                "SL": sl_display,
                 "P&L%": f"{pnl_pct:+.1f}%",
                 "Days": days_held,
                 "Max": round(max_price, 2),
@@ -186,7 +210,6 @@ def _analyze_weekly_failures(conn) -> Dict[str, float]:
     if fail_rsi and win_rsi:
         fail_med = statistics.median(fail_rsi)
         win_med = statistics.median(win_rsi)
-        # If failures have higher RSI, tighten the max; if lower RSI, raise the min
         if fail_med > win_med + 3:
             suggestions["rsi_max"] = max(60.0, win_med + 5)
         if fail_med < win_med - 3:
@@ -199,7 +222,7 @@ def _analyze_weekly_failures(conn) -> Dict[str, float]:
         fail_med = statistics.median(fail_adx)
         win_med = statistics.median(win_adx)
         if win_med > fail_med + 2:
-            suggestions["adx_min"] = win_med - 3  # Raise minimum ADX threshold
+            suggestions["adx_min"] = win_med - 3
 
     # — Volume spike analysis —
     fail_vol = [f["vol_spike"] for f in failures if f["vol_spike"] is not None]
@@ -225,9 +248,26 @@ def _analyze_weekly_failures(conn) -> Dict[str, float]:
     if fail_rs and win_rs:
         fail_med = statistics.median(fail_rs)
         win_med = statistics.median(win_rs)
-        # If winners have much higher RS, raise min threshold for 52w_low
         if win_med > fail_med + 5:
             suggestions["min_pct_from_52w_low"] = max(15.0, win_med - 10)
+
+    # — INDIAN MARKET: Delivery volume analysis —
+    fail_del = [f["delivery_vol_pct"] for f in failures if f.get("delivery_vol_pct") is not None]
+    win_del = [w["delivery_vol_pct"] for w in winners if w.get("delivery_vol_pct") is not None]
+    if fail_del and win_del:
+        fail_med = statistics.median(fail_del)
+        win_med = statistics.median(win_del)
+        if win_med > fail_med + 5:
+            suggestions["delivery_vol_min_pct"] = max(35.0, fail_med + 3)
+
+    # — INDIAN MARKET: PE ratio analysis —
+    fail_pe = [f["pe_ratio"] for f in failures if f.get("pe_ratio") is not None]
+    win_pe = [w["pe_ratio"] for w in winners if w.get("pe_ratio") is not None]
+    if fail_pe and win_pe:
+        fail_med = statistics.median(fail_pe)
+        win_med = statistics.median(win_pe)
+        if fail_med > win_med + 5:
+            suggestions["max_pe_ratio"] = max(30.0, win_med + 5)
 
     return suggestions
 
@@ -320,7 +360,7 @@ def _analyze_swing_failures(conn) -> Dict[str, float]:
         if fail_med > win_med + 3:
             suggestions["pct_from_52w_high_max"] = win_med + 2
 
-    # Composite score minimum — raise if losers have lower scores
+    # Composite score minimum
     fail_cs = [f["composite_score"] for f in failures if f.get("composite_score") is not None]
     win_cs = [w["composite_score"] for w in winners if w.get("composite_score") is not None]
     if fail_cs and win_cs:
@@ -329,30 +369,46 @@ def _analyze_swing_failures(conn) -> Dict[str, float]:
         if win_med > fail_med + 3:
             suggestions["min_composite_score"] = (fail_med + win_med) / 2
 
+    # ── INDIAN MARKET: Delivery volume analysis ─────────────────────
+    fail_del = [f["delivery_vol_pct"] for f in failures if f.get("delivery_vol_pct") is not None]
+    win_del = [w["delivery_vol_pct"] for w in winners if w.get("delivery_vol_pct") is not None]
+    if fail_del and win_del:
+        fail_med = statistics.median(fail_del)
+        win_med = statistics.median(win_del)
+        if win_med > fail_med + 5:
+            suggestions["delivery_vol_min_pct"] = max(35.0, fail_med + 3)
+
+    # ── INDIAN MARKET: PE ratio analysis ────────────────────────────
+    fail_pe = [f["pe_ratio"] for f in failures if f.get("pe_ratio") is not None]
+    win_pe = [w["pe_ratio"] for w in winners if w.get("pe_ratio") is not None]
+    if fail_pe and win_pe:
+        fail_med = statistics.median(fail_pe)
+        win_med = statistics.median(win_pe)
+        if fail_med > win_med + 5:
+            suggestions["max_pe_ratio"] = max(30.0, win_med + 5)
+
     return suggestions
 
 
 def _tighten_from_pure_losses(conn, screener_type: str, bounds: dict) -> Dict[str, float]:
     """When win rate is 0% and there are no winners to compare against,
-    tighten filters based on the characteristics of the losing trades.
-    The idea: if ALL picks lost, the current thresholds are too loose."""
+    tighten filters based on the characteristics of the losing trades."""
     failures = db.get_failure_analysis(conn, screener_type)
     if len(failures) < 2:
         return {}
 
     suggestions = {}
 
-    # Tighten ADX — losers had weak ADX, raise the minimum
+    # Tighten ADX
     fail_adx = [f["adx"] for f in failures if f["adx"] is not None]
     if fail_adx:
         med = statistics.median(fail_adx)
         param = "adx_min" if screener_type == "weekly" else "min_adx"
         _, max_val, default = bounds.get(param, (15, 30, 20))
         current = db.get_algo_param(conn, screener_type, param, default)
-        # Push minimum up toward median of losers (they should have been filtered)
         suggestions[param] = min(max_val, med + 2)
 
-    # Tighten volume — losers had weak volume
+    # Tighten volume
     fail_vol = [f["vol_spike"] for f in failures if f["vol_spike"] is not None]
     if fail_vol:
         med = statistics.median(fail_vol)
@@ -360,7 +416,7 @@ def _tighten_from_pure_losses(conn, screener_type: str, bounds: dict) -> Dict[st
         _, max_val, default = bounds.get(param, (1.0, 2.5, 1.3))
         suggestions[param] = min(max_val, med + 0.2)
 
-    # Tighten 52-week proximity — losers were too far from high
+    # Tighten 52-week proximity
     fail_52w = [f["pct_from_52w_hi"] for f in failures if f["pct_from_52w_hi"] is not None]
     if fail_52w:
         med = statistics.median(fail_52w)
@@ -368,7 +424,7 @@ def _tighten_from_pure_losses(conn, screener_type: str, bounds: dict) -> Dict[st
         min_val, _, default = bounds.get(param, (5, 25, 15))
         suggestions[param] = max(min_val, med - 1)
 
-    # Tighten RSI — narrow the band
+    # Tighten RSI
     fail_rsi = [f["rsi"] for f in failures if f["rsi"] is not None]
     if fail_rsi:
         med = statistics.median(fail_rsi)
@@ -384,8 +440,15 @@ def _tighten_from_pure_losses(conn, screener_type: str, bounds: dict) -> Dict[st
         if fail_cs:
             med = statistics.median(fail_cs)
             _, max_val, default = bounds.get("min_composite_score", (30, 65, 45))
-            # Push threshold above median of losers
             suggestions["min_composite_score"] = min(max_val, med + 3)
+
+    # INDIAN MARKET: Tighten delivery volume
+    fail_del = [f["delivery_vol_pct"] for f in failures if f.get("delivery_vol_pct") is not None]
+    if fail_del:
+        med = statistics.median(fail_del)
+        param = "delivery_vol_min_pct"
+        _, max_val, default = bounds.get(param, (30, 70, 45))
+        suggestions[param] = min(max_val, med + 5)
 
     return suggestions
 
@@ -500,15 +563,18 @@ def print_performance_report(conn):
                 default_str = f" (default: {bounds[2]})" if bounds else ""
                 print(f"      {k:30s} = {v:.4f}{default_str}")
 
-        # Show recent failures
+        # Show recent failures with Indian market data
         failures = db.get_failure_analysis(conn, stype)
         if failures:
             print(f"\n    Recent Failures ({min(len(failures), 5)}):")
             for f in failures[:5]:
                 ret = f.get("actual_return_pct")
                 ret_str = f"{ret:+.1f}%" if ret is not None else "N/A"
+                del_str = f" Del:{f.get('delivery_vol_pct', 'N/A')}%" if f.get('delivery_vol_pct') else ""
+                pe_str = f" PE:{f.get('pe_ratio', 'N/A')}" if f.get('pe_ratio') else ""
                 print(f"      {f['ticker']:12s} {f['run_date']}  Return: {ret_str}  "
-                      f"RSI: {f.get('rsi', 'N/A')}  ADX: {f.get('adx', 'N/A')}")
+                      f"RSI: {f.get('rsi', 'N/A')}  ADX: {f.get('adx', 'N/A')}"
+                      f"{del_str}{pe_str}")
 
         print()
 
@@ -520,9 +586,12 @@ def print_performance_report(conn):
             rows = []
             for p in open_picks[:10]:
                 days = (datetime.now() - datetime.strptime(p["run_date"], "%Y-%m-%d")).days
+                sl_display = f"{p['stop_loss']:.2f}"
+                if p.get("trailing_stop"):
+                    sl_display += f" (trail: {p['trailing_stop']:.2f})"
                 rows.append({
                     "Ticker": p["ticker"], "Entry": p["entry_price"],
-                    "Target": p["target"], "SL": p["stop_loss"],
+                    "Target": p["target"], "SL": sl_display,
                     "Days": days, "Confidence": p.get("confidence", ""),
                 })
             print(tabulate(pd.DataFrame(rows), headers="keys", tablefmt="simple", showindex=False))
@@ -542,6 +611,25 @@ def print_performance_report(conn):
                   f"{r['total_picks'] or 0} total picks | "
                   f"First: {r['first_run']} | Last: {r['last_run']}")
     print()
+
+    # Show market breadth history
+    breadth = conn.execute("""
+        SELECT * FROM market_breadth_log ORDER BY log_date DESC LIMIT 5
+    """).fetchall()
+    if breadth:
+        print(f"  Market Breadth History (last {len(breadth)} days):")
+        rows = []
+        for b in breadth:
+            rows.append({
+                "Date": b["log_date"], "Nifty": f"{b['nifty_close']:.0f}" if b['nifty_close'] else "N/A",
+                "A/D": f"{b['advance_count']}/{b['decline_count']}",
+                "%>SMA50": f"{b['pct_above_sma50']:.0f}%" if b['pct_above_sma50'] else "N/A",
+                "VIX": f"{b['india_vix']:.1f}" if b['india_vix'] else "N/A",
+                "FII": f"{b['fii_net_equity']:+.0f}" if b['fii_net_equity'] else "N/A",
+                "DII": f"{b['dii_net_equity']:+.0f}" if b['dii_net_equity'] else "N/A",
+            })
+        print(tabulate(pd.DataFrame(rows), headers="keys", tablefmt="simple", showindex=False))
+        print()
 
 
 # ─── RESET PARAMS ────────────────────────────────────────────────────────────
@@ -567,6 +655,8 @@ def main():
                         help="Show full performance report")
     parser.add_argument("--reset", action="store_true",
                         help="Reset all learned parameters to defaults")
+    parser.add_argument("--update-trailing", action="store_true",
+                        help="Update trailing stops for all open picks only")
     args = parser.parse_args()
 
     conn = db.get_conn()
@@ -578,6 +668,14 @@ def main():
 
     if args.report:
         print_performance_report(conn)
+        conn.close()
+        return
+
+    if args.update_trailing:
+        print(f"Updating trailing stops...")
+        w = imu.update_trailing_stops(conn, "weekly")
+        s = imu.update_trailing_stops(conn, "swing")
+        print(f"  Weekly: {w} updated | Swing: {s} updated")
         conn.close()
         return
 

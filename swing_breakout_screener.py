@@ -7,6 +7,17 @@ upside potential over 1-2 months.
 Unlike weekly_stock_picker.py (strict checklist), this uses a SCORING
 approach — more stocks pass, ranked by composite score.
 
+NEW INDIAN MARKET FEATURES:
+- Reliable Nifty 500 fetching with DB cache
+- Yahoo Finance retry logic for problematic symbols
+- Delivery volume % filter (institutional accumulation)
+- PE ratio filter (avoid overvalued stocks)
+- F&O segment awareness
+- FII/DII activity in market regime check
+- Market breadth validation
+- Trailing stop-loss tracking
+- Config via config.json
+
 Run anytime. Best on weekends for the following week.
 
 Usage:
@@ -14,6 +25,7 @@ Usage:
     python swing_breakout_screener.py --fast            # Skip fundamentals
     python swing_breakout_screener.py --top 20          # Top 20 stocks
     python swing_breakout_screener.py --check-portfolio # Check open swing trades
+    python swing_breakout_screener.py --update-cache    # Force refresh Nifty 500 cache
 
 All picks are stored in SQLite (screener.db) and backtested automatically.
 """
@@ -36,6 +48,7 @@ import yfinance as yf
 from tabulate import tabulate
 
 import db
+import indian_market_utils as imu
 
 warnings.filterwarnings("ignore")
 
@@ -62,6 +75,28 @@ HEADERS = {
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+def load_config() -> dict:
+    """Load config from config.json, merging with defaults."""
+    defaults = {
+        "top_n": 10, "min_price": 50, "max_price": 50000,
+        "min_avg_volume_20d": 100000, "min_avg_traded_value_20d": 5000000,
+        "parallel_workers": 10,
+        "delivery_vol_min_pct": 45, "max_pe_ratio": 50,
+        "target_upside_pct": 15, "stop_loss_atr_multiple": 2.5,
+        "min_risk_reward_ratio": 2.0,
+        "trailing_stop_activate_pct": 10, "trailing_stop_drawdown_pct": 5,
+    }
+    try:
+        with open("config.json") as f:
+            cfg = json.load(f)
+            settings = cfg.get("screener_settings", {})
+            defaults.update(settings)
+    except Exception:
+        pass
+    return defaults
+
 
 # Default scoring weights — these get auto-tuned by the backtester
 DEFAULT_WEIGHTS = {
@@ -94,6 +129,10 @@ DEFAULT_FILTERS = {
     "parallel_workers": 10,
     "top_n": 10,
     "max_per_sector": 2,
+    # Indian market specific filters
+    "delivery_vol_min_pct": 45,
+    "max_pe_ratio": 50,
+    "min_fo_flag": 0,          # 0 = any, 1 = F&O only, -1 = non-F&O only
 }
 
 
@@ -113,33 +152,11 @@ def load_tuned_params(conn) -> Tuple[dict, dict]:
 # ─── DATA FETCHING ────────────────────────────────────────────────────────────
 
 def get_nifty500_symbols() -> Tuple[List[str], Dict[str, str]]:
-    """Returns (symbol_list, {symbol: industry}) from NSE CSV."""
-    print("[1/7] Fetching Nifty 500 constituents...")
-    for url in [
-        "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
-        "https://www1.nseindia.com/content/indices/ind_nifty500list.csv",
-    ]:
-        try:
-            df = pd.read_csv(url, timeout=15)
-            symbols = df["Symbol"].tolist()
-            sector_map = {}
-            if "Industry" in df.columns:
-                sector_map = dict(zip(df["Symbol"], df["Industry"]))
-            print(f"     {len(symbols)} stocks loaded")
-            return symbols, sector_map
-        except Exception:
-            continue
-    print("     [WARN] Using Nifty 50 fallback")
-    return [
-        "RELIANCE","TCS","HDFCBANK","INFY","ICICIBANK","HINDUNILVR","ITC",
-        "SBIN","BHARTIARTL","KOTAKBANK","LT","AXISBANK","ASIANPAINT","MARUTI",
-        "BAJFINANCE","TITAN","SUNPHARMA","HCLTECH","NTPC","TATAMOTORS",
-        "ULTRACEMCO","WIPRO","POWERGRID","NESTLEIND","ONGC","JSWSTEEL",
-        "TATASTEEL","ADANIENT","ADANIPORTS","BAJAJFINSV","COALINDIA","GRASIM",
-        "TECHM","CIPLA","DRREDDY","BPCL","DIVISLAB","APOLLOHOSP","EICHERMOT",
-        "HEROMOTOCO","TATACONSUM","BRITANNIA","SBILIFE","HDFCLIFE","M&M",
-        "INDUSINDBK","HINDALCO","UPL","BAJAJ-AUTO","LTIM",
-    ], {}
+    """Returns (symbol_list, {symbol: industry}) — uses cached Nifty 500."""
+    conn = db.get_conn()
+    symbols, sector_map = imu.fetch_nifty500_symbols(conn)
+    conn.close()
+    return symbols, sector_map
 
 
 def get_nifty50_history(period="1y") -> pd.DataFrame:
@@ -287,7 +304,7 @@ def compute_bollinger(c, period=20, mult=2.0):
 def analyze_stock(symbol, weights, filters, nifty_hist, bulk_deals, skip_fund=False):
     """Analyze one stock with weighted multi-factor scoring. Returns dict or None."""
     try:
-        hist = yf.Ticker(f"{symbol}.NS").history(period="1y")
+        hist = imu.fetch_yahoo_data(symbol, period="1y")
     except Exception:
         return None
     if hist is None or len(hist) < 201:
@@ -303,6 +320,23 @@ def analyze_stock(symbol, weights, filters, nifty_hist, bulk_deals, skip_fund=Fa
     if avg_vol < filters["min_avg_volume_20d"]:
         return None
     if avg_vol * price < filters["min_avg_traded_value_20d"]:
+        return None
+
+    # ── INDIAN MARKET: Fetch delivery volume % and PE ────────────────────
+    delivery_pct = imu.fetch_delivery_volume(symbol)
+    if delivery_pct is not None and delivery_pct < filters.get("delivery_vol_min_pct", 45):
+        return None  # Low delivery % = speculative trading, not accumulation
+
+    pe_ratio = imu.fetch_pe_ratio(symbol)
+    max_pe = filters.get("max_pe_ratio", 50)
+    if pe_ratio is not None and pe_ratio > max_pe:
+        return None  # Too overvalued
+
+    fo_flag = 1 if imu.is_fo_stock(symbol) else 0
+    min_fo = filters.get("min_fo_flag", 0)
+    if min_fo == 1 and not fo_flag:
+        return None
+    if min_fo == -1 and fo_flag:
         return None
 
     # SMAs
@@ -500,6 +534,13 @@ def analyze_stock(symbol, weights, filters, nifty_hist, bulk_deals, skip_fund=Fa
     if sentiment > 0.15: reasons.append("Positive news")
     if from_hi < 5: reasons.append("Near 52W high")
     if deal_count > 0: reasons.append(f"{deal_count} bulk deal(s)")
+    # Indian market specific reasons
+    if delivery_pct and delivery_pct > 60:
+        reasons.append(f"Delivery {delivery_pct:.0f}% (accumulation)")
+    if fo_flag:
+        reasons.append("F&O stock")
+    if pe_ratio and pe_ratio < 30:
+        reasons.append(f"PE {pe_ratio:.0f}x (fair)")
 
     return {
         "ticker": symbol, "last_close": price, "entry": entry,
@@ -520,6 +561,10 @@ def analyze_stock(symbol, weights, filters, nifty_hist, bulk_deals, skip_fund=Fa
         "fund_sc": round(fundamental_score, 2), "sent_sc": round(sentiment_score, 2),
         "prox_sc": round(proximity_score, 2), "bulk_sc": round(bulk_score, 2),
         "rationale": " | ".join(reasons) if reasons else "Moderate setup",
+        # Indian market specific data
+        "delivery_vol_pct": delivery_pct,
+        "pe_ratio": pe_ratio,
+        "fo_flag": fo_flag,
     }
 
 
@@ -593,6 +638,10 @@ def save_picks_to_db(conn, results, top_n, sector_map, max_per_sector=2):
             "news_sentiment": r["news_sentiment"],
             "composite_score": r["composite_score"],
             "rationale": r["rationale"], "filters_json": json.dumps(r),
+            "delivery_vol_pct": r.get("delivery_vol_pct"),
+            "pe_ratio": r.get("pe_ratio"),
+            "fo_flag": r.get("fo_flag", 0),
+            "fii_net_activity": None,
         })
         if row_id: count += 1
     print(f"     {count} new picks saved to database")
@@ -600,7 +649,7 @@ def save_picks_to_db(conn, results, top_n, sector_map, max_per_sector=2):
 
 
 def check_portfolio(conn):
-    """Check open swing trades for exit signals."""
+    """Check open swing trades for exit signals. Includes trailing stop logic."""
     open_picks = db.get_open_picks(conn, "swing")
     if not open_picks:
         print("No open swing trades.")
@@ -614,16 +663,19 @@ def check_portfolio(conn):
     rows = []
     for p in open_picks:
         try:
-            hist = yf.Ticker(f"{p['ticker']}.NS").history(period="5d")
+            hist = yf.Ticker(imu.yahoo_ticker(p["ticker"])).history(period="5d")
             if hist.empty: continue
             current = float(hist["Close"].iloc[-1])
             entry = p["entry_price"]; target = p["target"]; sl = p["stop_loss"]
+            trailing_sl = p.get("trailing_stop")
+            effective_sl = max(trailing_sl, sl) if trailing_sl else sl
+
             pnl = (current / entry - 1) * 100
             days = (datetime.now() - datetime.strptime(p["run_date"], "%Y-%m-%d")).days
 
             # Track max/min since entry for detailed outcome logging
             try:
-                full_hist = yf.Ticker(f"{p['ticker']}.NS").history(start=p["run_date"])
+                full_hist = yf.Ticker(imu.yahoo_ticker(p["ticker"])).history(start=p["run_date"])
                 max_price = float(full_hist["High"].max()) if not full_hist.empty else current
                 min_price = float(full_hist["Low"].min()) if not full_hist.empty else current
             except Exception:
@@ -633,12 +685,16 @@ def check_portfolio(conn):
             status = None
             if current >= target:
                 action = "SELL (TARGET HIT)"; status = "TARGET_HIT"
-            elif current <= sl:
+            elif current <= effective_sl:
                 action = "SELL (STOP-LOSS)"; status = "STOP_LOSS"
             elif days > 120:
                 action = "REVIEW (>120 days)"; status = "EXPIRED"
             elif pnl > 10:
-                action = f"HOLD (trail SL to {entry:.2f})"
+                # Update trailing stop
+                new_trailing = imu.compute_trailing_stop(entry, current)
+                if new_trailing and (not trailing_sl or new_trailing > trailing_sl):
+                    db.update_trailing_stop(conn, p["id"], new_trailing)
+                action = f"HOLD (trail SL)"
 
             if status:
                 db.close_pick(conn, p["id"], status, current,
@@ -652,9 +708,10 @@ def check_portfolio(conn):
                     "action_taken": action,
                 })
 
+            sl_display = f"{effective_sl:.2f}" + (f" (trail)" if trailing_sl else "")
             rows.append({
                 "Ticker": p["ticker"], "Entry": entry, "Current": round(current, 2),
-                "Target": target, "SL": sl, "P&L_%": f"{pnl:+.1f}%",
+                "Target": target, "SL": sl_display, "P&L_%": f"{pnl:+.1f}%",
                 "Days": days, "Action": action,
             })
         except Exception:
@@ -682,17 +739,17 @@ def display_results(top_picks, conn):
         print(f"  SWING-TRADE PICKS — {date_str} (1-2 Month Horizon)")
         print(f"{'='*100}\n")
         print("  No picks to display.\n")
-        print(f"  Saved: {csv_path} + screener.db" if os.path.exists(csv_path) else "")
+        if os.path.exists(csv_path):
+            print(f"  Saved: {csv_path} + screener.db")
         print(f"  Check trades: python swing_breakout_screener.py --check-portfolio\n")
         return
 
     rows = []
     for r in top_picks:
-        rows.append({
+        row = {
             "Ticker": r["ticker"], "Signal": r["confidence"],
             "Score": r["composite_score"], "Close": r["last_close"],
-            "Entry": r["entry"], "Target_10%": r["target_10"],
-            "Target_15%": r["target_15"], "Target_20%": r["target_20"],
+            "Entry": r["entry"], "Target_15%": r["target_15"],
             "Stop_Loss": r["stop_loss"], "R:R": r["risk_reward"],
             "RSI": r["rsi"], "ADX": r["adx"], "Vol": f"{r['vol_spike']}x",
             "RS_1M": f"{r['rel_str_1m']:+.1f}%",
@@ -700,7 +757,16 @@ def display_results(top_picks, conn):
             "Rev_Gr": f"{r['rev_growth']:.0f}%" if r["rev_growth"] else "N/A",
             "Profit_Gr": f"{r['profit_growth']:.0f}%" if r["profit_growth"] else "N/A",
             "Rationale": r["rationale"],
-        })
+        }
+        # Add Indian market specific columns
+        if r.get("delivery_vol_pct"):
+            row["Delivery%"] = f"{r['delivery_vol_pct']:.0f}%"
+        if r.get("pe_ratio"):
+            row["PE"] = f"{r['pe_ratio']:.0f}x"
+        if r.get("fo_flag"):
+            row["F&O"] = "Yes"
+        rows.append(row)
+
     df = pd.DataFrame(rows)
     df.to_csv(csv_path, index=False)
 
@@ -709,6 +775,16 @@ def display_results(top_picks, conn):
     print(f"{'='*100}\n")
 
     display = ["Ticker", "Signal", "Score", "Close", "Target_15%", "Stop_Loss", "R:R", "Rationale"]
+    # Add Indian market specific columns if present
+    extra_cols = ["Delivery%", "PE", "F&O"]
+    for c in extra_cols:
+        if c in df.columns:
+            display.append(c)
+    # Add some technical columns
+    for c in ["RSI", "ADX", "Vol"]:
+        if c in df.columns:
+            display.append(c)
+
     print(tabulate(df[display], headers="keys", tablefmt="grid", showindex=False))
 
     stats = db.get_performance_stats(conn, "swing")
@@ -719,6 +795,35 @@ def display_results(top_picks, conn):
     print(f"  Check trades: python swing_breakout_screener.py --check-portfolio\n")
 
 
+# ─── MARKET BREADTH LOGGING ─────────────────────────────────────────────────
+
+def log_market_breadth(conn, symbols: List[str]):
+    """Compute and log market breadth to DB."""
+    print("     Logging market breadth...")
+    try:
+        nifty = yf.Ticker("^NSEI").history(period="2mo")
+        vix = yf.Ticker("^INDIAVIX").history(period="5d")
+        breadth = imu.compute_market_breadth(symbols, min_stocks=50)
+        fii, dii = imu.fetch_fii_dii_activity()
+
+        data = {
+            "log_date": datetime.now().strftime("%Y-%m-%d"),
+            "nifty_close": float(nifty["Close"].iloc[-1]) if not nifty.empty else None,
+            "nifty_sma20": float(nifty["Close"].rolling(20).mean().iloc[-1]) if not nifty.empty and len(nifty) >= 20 else None,
+            "india_vix": float(vix["Close"].iloc[-1]) if not vix.empty else None,
+            "advance_count": breadth.get("advance_count"),
+            "decline_count": breadth.get("decline_count"),
+            "pct_above_sma50": breadth.get("pct_above_sma50"),
+            "fii_net_equity": fii,
+            "dii_net_equity": dii,
+        }
+        db.log_market_breadth(conn, data)
+        print(f"     Breadth logged: A/D {breadth.get('advance_count', '?')}/{breadth.get('decline_count', '?')} | "
+              f"{breadth.get('pct_above_sma50', '?')}% above SMA50")
+    except Exception as e:
+        print(f"     [WARN] Could not log breadth: {e}")
+
+
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 
 def main():
@@ -727,6 +832,7 @@ def main():
     parser.add_argument("--top", type=int, default=None)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--check-portfolio", action="store_true")
+    parser.add_argument("--update-cache", action="store_true", help="Force refresh Nifty 500 cache")
     args = parser.parse_args()
 
     conn = db.get_conn()
@@ -736,14 +842,26 @@ def main():
         conn.close()
         return
 
+    if args.update_cache:
+        print("Force refreshing Nifty 500 cache...")
+        symbols, sector_map = imu.fetch_nifty500_symbols(conn)
+        db.set_cached_symbols(conn, "nifty500", symbols, sector_map)
+        print(f"Cached {len(symbols)} symbols.")
+        conn.close()
+        return
+
     print("\n" + "="*70)
     print("  SWING-TRADE BREAKOUT SCREENER (1-2 Month Horizon)")
     print("  Target: 10-20% upside | Scoring-based ranking")
     print("="*70 + "\n")
 
     weights, filters = load_tuned_params(conn)
+    config = load_config()
     if args.top: filters["top_n"] = args.top
     if args.workers: filters["parallel_workers"] = args.workers
+    # Apply config settings to filters
+    filters["delivery_vol_min_pct"] = config.get("delivery_vol_min_pct", 45)
+    filters["max_pe_ratio"] = config.get("max_pe_ratio", 50)
 
     symbols, sector_map = get_nifty500_symbols()
     if not symbols: sys.exit(1)
@@ -752,41 +870,17 @@ def main():
     bulk_deals = fetch_bulk_deals()
 
     print("[4/7] Market regime check...")
-    regime_ok = True
-    regime_reason = ""
-    try:
-        nifty_close = nifty_hist["Close"]
-        sma20 = float(nifty_close.rolling(20).mean().iloc[-1])
-        current_nifty = float(nifty_close.iloc[-1])
-        if current_nifty <= sma20:
-            regime_ok = False
-            regime_reason = (f"Nifty 50 ({current_nifty:.0f}) below 20-SMA ({sma20:.0f})")
-        print(f"     Nifty 50: {current_nifty:.0f} | 20-SMA: {sma20:.0f} | "
-              f"{'ABOVE (OK)' if current_nifty > sma20 else 'BELOW (BLOCKED)'}")
-    except Exception:
-        print("     [WARN] Could not check Nifty regime")
-    try:
-        india_vix = yf.Ticker("^INDIAVIX").history(period="5d")
-        if not india_vix.empty:
-            vix_val = float(india_vix["Close"].iloc[-1])
-            print(f"     India VIX: {vix_val:.1f}")
-            if vix_val > 20:
-                regime_ok = False
-                regime_reason += f" | India VIX ({vix_val:.1f}) > 20"
-    except Exception:
-        pass
-    try:
-        sp = yf.Ticker("^GSPC").history(period="5d")
-        print(f"     S&P 500: {float(sp['Close'].pct_change().iloc[-1]*100):+.2f}%")
-    except Exception:
-        pass
+    regime = imu.enhanced_regime_check(conn)
 
-    if not regime_ok:
-        print(f"\n  MARKET REGIME BLOCKED: {regime_reason}")
-        print("  Sitting out \u2014 capital preservation > chasing picks.\n")
-        db.log_run(conn, "swing", len(symbols), 0, None, filters, notes=f"BLOCKED: {regime_reason}")
+    if not regime["ok"]:
+        print(f"\n  MARKET REGIME BLOCKED: {regime['reason']}")
+        print("  Sitting out — capital preservation > chasing picks.\n")
+        db.log_run(conn, "swing", len(symbols), 0, None, filters, notes=f"BLOCKED: {regime['reason']}")
         conn.close()
         sys.exit(0)
+
+    # Log breadtb after regime check
+    log_market_breadth(conn, symbols)
 
     results = run_screening(symbols, weights, filters, nifty_hist, bulk_deals, skip_fund=args.fast)
     if not results:
