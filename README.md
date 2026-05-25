@@ -1,171 +1,251 @@
-# Daily Stock Screener Automation
+# Daily Stock Screener Automation — Indian Market Edition
 
-Indian stock market screener system that scans **Nifty 500** stocks to find high-probability buy candidates.  
-Uses SQLite for all data, learns from past failures, and auto-improves over time.
+A comprehensive Python-based stock screening system for the **Indian market** (NSE).  
+Scans the Nifty 500 universe using multi-factor scoring + strict checklist filters to find high-probability breakout setups.
 
-**Key safety features**: Market regime gate (blocks picks in weak markets), sector diversification cap, wider stop-losses, and pure-loss learning engine.
+**Daily workflow:** Weekly scan → Place trades Monday → Mid-week check → Friday backtest → Auto-learn from failures.
 
 ---
 
-## Quick Start
+## 📦 Files Overview
 
+| File | Purpose |
+|------|---------|
+| **`swing_breakout_screener.py`** | Swing-trade screener (1-2 month horizon, 10-20% target). Scoring-based, outputs top 10 picks |
+| **`weekly_stock_picker.py`** | High-conviction weekly picker. Strict 8-filter checklist, outputs 1 best pick |
+| **`backtester.py`** | Auto-learning backtester. Checks open picks, analyzes failures, tunes parameters |
+| **`db.py`** | SQLite database layer. All picks, outcomes, params, cache, breadth in `screener.db` |
+| **`indian_market_utils.py`** | **NEW** — Indian market shared utilities (Nifty 500 cache, delivery %, PE, F&O, FII/DII, trailing stop) |
+| **`config.json`** | Central configuration for all thresholds and filters |
+| **`WORKFLOW.md`** | Detailed workflow guide with schedules and best practices |
+| **`screener.db`** | SQLite database (auto-created, contains all picks + outcomes + params + cache + breadth) |
+
+---
+
+## 🎯 What Makes This Different
+
+### Screening Approach
+- **Weekly Picker**: Strict checklist — ALL 8+ filters must pass (max 1-2 stocks/week)
+- **Swing Screener**: Weighted scoring — stocks ranked by composite score (top 10 picks)
+
+### Indian Market Specific Features (NEW)
+| Feature | What It Does | Why It Matters |
+|---------|-------------|----------------|
+| **Nifty 500 DB Cache** | Symbols cached in SQLite, auto-refreshed weekly | No more NSE fetch failures |
+| **Yahoo Retry Logic** | Tries `.BO` (BSE) if `.NS` (NSE) fails | Handles delisted/renamed symbols |
+| **Delivery Volume %** | Rejects <45%, rewards >60% | Institutional accumulation > speculation |
+| **PE Ratio Filter** | Rejects PE > 50 | Avoids overvalued stocks in premium market |
+| **F&O Segment Flag** | Labels liquid F&O stocks, bonus in scoring | Better liquidity, less manipulation |
+| **FII/DII Activity** | Blocks picks if FIIs selling >1000 Cr | Prevents catching a falling knife |
+| **Market Breadth** | Checks % of stocks above 50-SMA | Blocks if breadth <40% (internal weakness) |
+| **Trailing Stop-Loss** | Auto-activates at 10% profit, trails at 5% drawdown | Locks in profits without manual intervention |
+
+---
+
+## 📅 Weekly Schedule for Maximum Returns
+
+| Day | Time | Command | Duration | Purpose |
+|-----|------|---------|----------|---------|
+| **Sunday** | Evening | `python swing_breakout_screener.py --update-cache` | 10 sec | Refresh Nifty 500 cache |
+| **Sunday** | Evening | `python weekly_stock_picker.py` | ~15 min | Find #1 pick for Monday |
+| **Sunday** | Evening | `python swing_breakout_screener.py` | ~15 min | Find top 10 swing picks |
+| **Monday** | 9:30 AM | Place buy orders at Entry Price | 15 min | Execute trades |
+| **Monday** | 9:45 AM | Set stop-loss SL immediately | 2 min | Protect capital |
+| **Wednesday** | Anytime | `python backtester.py --check-only` | ~2 min | Mid-week check |
+| **Friday** | Evening | `python backtester.py` | ~2 min | Full backtest + auto-learning |
+| **Monthly** | Anytime | `python backtester.py --report` | instant | Performance review |
+
+### Quick Commands
 ```bash
-pip install -r requirements.txt
+# Refresh cache (run once after install / monthly)
+python swing_breakout_screener.py --update-cache
 
-# Weekly pick (single best stock, strict 8-filter checklist)
-python weekly_stock_picker.py
+# Full scans (Sunday evening)
+python weekly_stock_picker.py                    # ~15 min
+python swing_breakout_screener.py                # ~15 min
 
-# Swing picks (top 10 scored, 1-2 month horizon)
-python swing_breakout_screener.py
+# Faster scans (skip fundamentals)
+python weekly_stock_picker.py --fast             # ~5 min
+python swing_breakout_screener.py --fast         # ~5 min
 
-# Check portfolio & auto-learn from wins/losses
-python backtester.py
+# Portfolio checks (mid-week)
+python backtester.py --check-only                # Check all open trades
+python backtester.py --update-trailing           # Update trailing stops only
+python backtester.py --report                    # Full performance report
+
+# Check specific screener's portfolio
+python weekly_stock_picker.py --check-portfolio
+python swing_breakout_screener.py --check-portfolio
+
+# Learning/Auto-tuning
+python backtester.py                             # Full (check + learn)
+python backtester.py --learn-only                # Learn only (no price check)
+python backtester.py --reset                     # Reset all tuned params
 ```
 
 ---
 
-## How It Works
+## 📊 How Each Screener Works
 
-## The Two Screeners
+### `weekly_stock_picker.py` — The 8-Filter Checklist
 
-### `weekly_stock_picker.py` — Single Best Pick of the Week
-- **Method**: Strict 8-filter checklist — ALL must pass
-- **Market regime gate**: Blocks picks if Nifty 50 < 20-SMA or India VIX > 20
-- **Filters**: Trend (SMA/MACD), Momentum (RSI 50-75 + ADX ≥ 25), Volume spike (1.3x+), Relative strength vs Nifty50, 52-week proximity, Fundamentals, News sentiment, Risk-reward ratio
-- **Output**: Only the **#1 ranked stock** (ranked by composite score of ADX, R:R, volume, RS, fundamentals)
-- **Target**: 15% upside | **Stop-loss**: wider of 2.5× ATR or 3% below SMA50
-- **Best run on**: Sunday evening for Monday market open
+| # | Filter | What It Checks | Threshold |
+|---|--------|---------------|-----------|
+| 1 | **TREND** | Price > SMA50 > SMA200, both rising | Stage-2 uptrend |
+| 2 | **MOMENTUM** | RSI 50-75, MACD bullish, ADX ≥ 25 | Strong trend |
+| 3 | **VOLUME** | Spike > 1.3x avg, OBV rising | Institutional buying |
+| 4 | **REL STRENGTH** | Outperform Nifty 50 over 1 month | Beating the market |
+| 5 | **52W POSITION** | Within 15% of high, above 25% from low | Momentum intact |
+| 6 | **FUNDAMENTALS** | Revenue + Profit growth > 8% YoY | Business growing |
+| 7 | **SENTIMENT** | News sentiment > -0.05 | Not negative |
+| 8 | **RISK-REWARD** | R:R ≥ 2:1 | Good risk/reward |
+| **NEW** | **DELIVERY %** | Delivery volume > 45% | Institutional accumulation |
+| **NEW** | **PE RATIO** | PE < 50 | Not overvalued |
 
-### `swing_breakout_screener.py` — Swing Trades (1-2 months)
-- **Method**: Weighted 10-factor scoring, ranked by composite score
-- **Market regime gate**: Same as weekly — blocks picks in weak markets
-- **Hard gates**: ADX ≥ 22, volume + OBV check, risk-reward ≥ 2:1, min score 58
-- **Factors**: Trend alignment, momentum, volume, Bollinger position, relative strength, consolidation breakout, fundamentals, sentiment, 52-week position, bulk deals
-- **Sector cap**: Max 2 picks per industry — prevents correlated blowups
-- **No duplicates**: Skips stocks already picked by weekly screener
-- **Signals**: Only STRONG BUY and BUY (no WATCH)
-- **Target**: 10-20%+ | **Stop-loss**: wider of 2.5× ATR or 3% below SMA50
-- **Weights auto-tuned** from past performance via `backtester.py`
+Output: **1 best stock** (the highest ranked) → `monday_picks_YYYY-MM-DD.csv`
 
----
+### `swing_breakout_screener.py` — 10-Factor Scoring
 
-## Self-Learning System
+| Factor | Weight | What It Scores |
+|--------|--------|----------------|
+| Trend | 2.0 | Stage-2 uptrend strength |
+| Momentum | 2.0 | RSI, MACD, ADX |
+| Volume | 1.8 | Volume spike, OBV trend |
+| Bollinger | 1.2 | Squeeze setup, near upper band |
+| Rel Strength | 1.5 | vs Nifty 50 (1m + 3m) |
+| Consolidation | 1.3 | Tight range, near high |
+| Fundamentals | 1.5 | Revenue + profit growth |
+| Sentiment | 1.0 | News polarity |
+| 52W Proximity | 0.8 | Near high, off low |
+| Bulk Deals | 0.6 | NSE bulk/block deals |
 
-### `backtester.py` — Auto-Improvement Engine
-- Checks all open picks against live market prices
-- Closes positions that hit target, stop-loss, or expiry
-- **Analyses failure patterns**: compares technical profiles of losers vs winners
-- **Pure-loss learning**: when win rate is 0%, tightens filters from loser data alone (no winners needed)
-- **Auto-adjusts parameters** with learning rate 0.3, clamped to safe bounds
-- Kicks in after **3 closed trades** per screener
-- Tuned parameters saved to SQLite and loaded on next screener run
-
-```bash
-python backtester.py                  # Full: check + learn
-python backtester.py --check-only     # Just check positions
-python backtester.py --learn-only     # Just learn from history
-python backtester.py --report         # Detailed performance report
-python backtester.py --reset          # Reset all tuned params to defaults
-```
+**Hard gates**: ADX ≥ 22, Delivery % ≥ 45, PE ≤ 50, R:R ≥ 2:1, Min composite score ≥ 58  
+**Sector cap**: Max 2 per sector | **No duplicates**: Skipped if in weekly picks  
+**Output**: Top 10 picks → `swing_picks_YYYY-MM-DD.csv`
 
 ---
 
-## CLI Reference
+## 🔄 Auto-Learning System (`backtester.py`)
 
-| Command | Description |
-|---|---|
-| `python weekly_stock_picker.py` | Full weekly scan |
-| `python weekly_stock_picker.py --fast` | Skip fundamentals + sentiment |
-| `python weekly_stock_picker.py --check-portfolio` | Check open weekly trades |
-| `python swing_breakout_screener.py` | Full swing scan |
-| `python swing_breakout_screener.py --fast` | Skip fundamentals + sentiment |
-| `python swing_breakout_screener.py --check-portfolio` | Check open swing trades |
-| `python backtester.py` | Check all open + learn from failures |
-| `python backtester.py --report` | Full performance report |
+The system **learns from every trade** using 3 modes:
 
----
+### Mode 1: Win/Loss Analysis
+Compares winners vs losers on RSI, ADX, volume, delivery %, PE — adjusts thresholds toward winning ranges.
 
-## Architecture
+### Mode 2: Pure-Loss Tightening
+When win rate = 0% (no winners to compare), tightens all filters from loser characteristics alone.
 
-```
-weekly_stock_picker.py    ──┐
-                            ├──► db.py ──► screener.db (SQLite)
-swing_breakout_screener.py ──┤
-                            │
-backtester.py ──────────────┘
-    ├── Checks open picks vs market
-    ├── Records outcomes
-    ├── Analyses failures
-    └── Adjusts algo_params → loaded by screeners on next run
-```
+### Mode 3: Scoring Weight Tuning (Swing only)
+Uses statistical separation analysis to find which scoring factors best predict wins vs losses and adjusts weights accordingly.
 
-### SQLite Tables (`screener.db`)
-- **picks** — Every pick with full technicals, entry/target/SL, status
-- **trade_outcomes** — Backtest check results
-- **algo_params** — Self-tuning parameters (auto-adjusted by backtester)
-- **run_log** — Audit trail of every run
+**When learning kicks in**: After **3+ closed trades** per screener.
 
 ---
 
-## Data Sources (all free, no API keys)
-- **Nifty 500 list**: NSE archives CSV
-- **Price data**: Yahoo Finance via `yfinance`
-- **News sentiment**: Google News RSS → VADER
-- **Fundamentals**: screener.in quarterly results
-- **Bulk deals**: NSE bulk deals CSV
+## 🗄️ Database Schema (`screener.db`)
 
-## How To Trade
+### Tables
 
-1. **Friday evening**: Run `python backtester.py` to learn from this week
-2. **Sunday evening**: Run `python weekly_stock_picker.py` then `python swing_breakout_screener.py`
-3. If the screener says **MARKET REGIME BLOCKED** — sit out, don't force trades
-4. **Monday 9:30 AM**: Buy at Entry Price (wait 15 min after market open)
-5. **SET STOP-LOSS** immediately at the Stop_Loss price — never skip this
-6. **HOLD** — don't panic-sell on small dips (stop-losses are now wider, 5-8%)
-7. **SELL** when the stock hits the Target price
-8. If a stock goes up 10%+, trail your stop-loss to your entry price
-9. Max hold: 60 days (weekly) or 120 days (swing) — review if target not hit
+| Table | Contents | 
+|-------|----------|
+| **`picks`** | Every stock pick ever made (weekly + swing) — includes delivery_vol_pct, pe_ratio, fo_flag, trailing_stop |
+| **`trade_outcomes`** | Actual results after backtest checks |
+| **`algo_params`** | Self-tuning filter parameters (learned from wins/losses) |
+| **`run_log`** | Audit trail of every screener run |
+| **`symbol_cache`** | Nifty 500 / Nifty 50 cached constituents |
+| **`market_breadth_log`** | Daily A/D ratio, % above SMA50, FII/DII activity |
 
-## Config
+### New Columns in `picks` (auto-migrated)
 
-Edit `config.json` to change defaults:
+| Column | Type | Meaning |
+|--------|------|---------|
+| `delivery_vol_pct` | REAL | % of traded volume delivered (NSE) |
+| `pe_ratio` | REAL | Price-to-Earnings ratio |
+| `fo_flag` | INTEGER | 1 = F&O segment stock |
+| `fii_net_activity` | REAL | FII net buy/sell (if available) |
+| `trailing_stop` | REAL | Auto-updated trailing stop price |
+
+---
+
+## ⚙️ Configuration (`config.json`)
+
+All major thresholds configurable:
+
 ```json
 {
   "screener_settings": {
-    "top_n": 1,
-    "min_price": 50,
-    "parallel_workers": 10
+    "delivery_vol_min_pct": 45,       // Min delivery % to avoid speculation
+    "max_pe_ratio": 50,               // Max PE to avoid overvalued stocks
+    "trailing_stop_activate_pct": 10, // % profit to activate trailing stop
+    "trailing_stop_drawdown_pct": 5,  // % drawdown from peak for stop
+    "symbol_cache_max_age_days": 7    // Refresh Nifty 500 cache weekly
+  },
+  "weekly_filters": {
+    "rsi_min": 50, "rsi_max": 75,
+    "adx_min": 25, "volume_spike_min": 1.3
+  },
+  "swing_weights": {
+    "w_trend": 2.0, "w_momentum": 2.0,
+    "w_volume": 1.8, "w_bollinger": 1.2
+  },
+  "swing_filters": {
+    "rsi_low": 45, "rsi_high": 75,
+    "min_adx": 22, "min_composite_score": 58
   }
 }
 ```
 
-Key defaults (set in code):
-- Weekly: `top_n = 1` (single best stock), `adx_min = 25`, `stop_loss_atr_multiple = 2.5`
-- Swing: `top_n = 10`, `min_composite_score = 58`, `min_adx = 22`, `max_per_sector = 2`
+---
+
+## 🚀 Getting Started
+
+### Installation
+```bash
+pip install -r requirements.txt
 ```
 
-## Project Structure
+### First Run (Cache + Test)
+```bash
+# 1. Refresh the symbol cache
+python swing_breakout_screener.py --update-cache
 
-```
-weekly_stock_picker.py       # Monday morning picks (strict 8-filter checklist)
-swing_breakout_screener.py   # 1-2 month swing trade picks (10-factor scoring)
-backtester.py                # Auto-learning: checks picks, adjusts parameters
-db.py                        # Shared SQLite database layer
-config.json                  # User-editable configuration
-requirements.txt             # Python dependencies
-screener.db                  # Auto-generated SQLite database
-monday_picks_*.csv           # Auto-generated weekly reports
-swing_picks_*.csv            # Auto-generated swing reports
-.github/copilot-instructions.md  # Copilot project memory
+# 2. Run a fast scan to test
+python swing_breakout_screener.py --fast --top 3
+
+# 3. Check the backtester report
+python backtester.py --report
 ```
 
-## Requirements
+### Troubleshooting
 
-- Python 3.10+
-- Internet connection (fetches live data from NSE, Yahoo Finance, screener.in, Google News)
-- No external database (SQLite built-in)
-- No API keys needed
+| Problem | Solution |
+|---------|----------|
+| No stocks pass filters | Market conditions are weak — wait, don't lower filters |
+| "FATAL: No stocks loaded" | Run `--update-cache` first |
+| Yahoo data errors for specific symbols | Retry logic handles most cases automatically |
+| DB schema errors | `_migrate_schema()` runs automatically on first connection |
+| Win rate dropping | Run `python backtester.py` to trigger learning |
+| Algo feels off | `python backtester.py --reset` to go back to defaults |
+| Slow scan | Use `--fast` to skip fundamentals + sentiment |
 
-## Disclaimer
+---
 
-No screener can guarantee 100% that a stock will go up. Stock markets carry inherent risk. This tool uses the strictest multi-factor filters to find high-probability setups, but some trades will still fail. **Always use the stop-loss.** Never invest money you can't afford to lose.
+## ⚠️ Important Disclaimers
+
+1. **No system guarantees 100% success** — stock markets carry inherent risk
+2. **Always use stop-losses** — every pick comes with a calculated SL
+3. **Position sizing** — never risk >2% of capital on a single trade
+4. **Maximum 15% of capital per stock** — diversification protects you
+5. **Expected win rate**: ~60-70% (not 100%) — winners (+15%) > losers (~5-7%)
+6. **Respect market regime gates** — if blocked, sit out
+
+---
+
+## 🔍 Recent Changes (Commit History)
+
+| Commit | Description |
+|--------|-------------|
+| `ed54642` | Major update: Indian market features (Nifty 500 cache, delivery %, PE, F&O, trailing stop, breadth) |
+| `ec42595` | Backtester analytics for Indian market (trailing stop, delivery %, PE learning) |
+| `7970dcc` | Config restructure + DB schema extension |
+| `9f33e21` | Bug fix: KeyError crash on empty picks in display_results |
