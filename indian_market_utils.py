@@ -16,6 +16,7 @@ Features:
 import json
 import logging
 import os
+import random
 import re
 import time
 from datetime import datetime, timedelta
@@ -29,6 +30,35 @@ import yfinance as yf
 import db
 
 logger = logging.getLogger(__name__)
+
+# Rate limiting: track last API call time to avoid Yahoo Finance throttling
+_last_api_call = 0.0
+_MIN_DELAY_BETWEEN_CALLS = 0.7  # seconds between individual yfinance calls
+_BATCH_DELAY = 3.0  # seconds between batch operations
+
+
+def _rate_limit():
+    """Enforce minimum delay between consecutive Yahoo Finance API calls."""
+    global _last_api_call
+    now = time.time()
+    elapsed = now - _last_api_call
+    if elapsed < _MIN_DELAY_BETWEEN_CALLS:
+        sleep_time = _MIN_DELAY_BETWEEN_CALLS - elapsed + random.uniform(0, 0.3)
+        time.sleep(sleep_time)
+    _last_api_call = time.time()
+
+
+def yf_history(ticker_str: str, period: str = "1y", start: str = None) -> Optional[pd.DataFrame]:
+    """Rate-limited wrapper for yfinance history()."""
+    _rate_limit()
+    try:
+        if start:
+            hist = yf.Ticker(ticker_str).history(start=start)
+        else:
+            hist = yf.Ticker(ticker_str).history(period=period)
+        return hist
+    except Exception:
+        return None
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -172,19 +202,17 @@ def yahoo_ticker(symbol: str) -> str:
 
 def fetch_yahoo_data(symbol: str, period: str = "1y") -> Optional[pd.DataFrame]:
     """
-    Fetch Yahoo Finance data with retry logic for problematic symbols.
-    Tries alternative ticker formats if the primary one fails.
+    Fetch Yahoo Finance data with rate limiting.
+    Uses .NS only (NSE). BSE tickers often return 404 on Yahoo.
+    Falls back to less strict length requirement if 200+ days unavailable.
     """
-    primary = yahoo_ticker(symbol)
-    alternatives = [f"{symbol}.BO"]  # BSE as backup
-
-    for ticker in [primary] + alternatives:
-        try:
-            hist = yf.Ticker(ticker).history(period=period)
-            if hist is not None and len(hist) >= 200:
-                return hist
-        except Exception:
-            continue
+    ticker = yahoo_ticker(symbol)
+    hist = yf_history(ticker, period=period)
+    if hist is not None and len(hist) >= 200:
+        return hist
+    # Edge case: recently listed stocks may not have 200 days
+    if hist is not None and len(hist) >= 50:
+        return hist
     return None
 
 
@@ -356,6 +384,7 @@ def compute_market_breadth(symbols: List[str], min_stocks: int = 100) -> dict:
 
     for sym in sampled:
         try:
+            # Use fetch_yahoo_data which already has rate limiting
             hist = fetch_yahoo_data(sym, period="3mo")
             if hist is None or len(hist) < 50:
                 continue
@@ -420,8 +449,8 @@ def update_trailing_stops(conn, screener_type: str):
     for p in open_picks:
         try:
             current_price = p.get("exit_price") or p.get("last_close")
-            # Fetch current price
-            hist = yf.Ticker(yahoo_ticker(p["ticker"])).history(period="5d")
+            # Fetch current price with rate limiting
+            hist = yf_history(yahoo_ticker(p["ticker"]), period="5d")
             if hist.empty:
                 continue
             current = float(hist["Close"].iloc[-1])
@@ -462,7 +491,7 @@ def enhanced_regime_check(conn) -> dict:
 
     # 1. Nifty vs 20-SMA
     try:
-        nifty = yf.Ticker("^NSEI").history(period="2mo")
+        nifty = yf_history("^NSEI", period="2mo")
         if not nifty.empty:
             nclose = nifty["Close"]
             sma20 = float(nclose.rolling(20).mean().iloc[-1])
@@ -483,7 +512,7 @@ def enhanced_regime_check(conn) -> dict:
 
     # 2. India VIX
     try:
-        vix = yf.Ticker("^INDIAVIX").history(period="5d")
+        vix = yf_history("^INDIAVIX", period="5d")
         if not vix.empty:
             vix_val = float(vix["Close"].iloc[-1])
             result["indicators"]["india_vix"] = vix_val
@@ -496,7 +525,7 @@ def enhanced_regime_check(conn) -> dict:
 
     # 3. S&P 500 pulse
     try:
-        sp = yf.Ticker("^GSPC").history(period="5d")
+        sp = yf_history("^GSPC", period="5d")
         if not sp.empty:
             sp_chg = float(sp["Close"].pct_change().iloc[-1] * 100)
             result["indicators"]["sp500_change"] = sp_chg

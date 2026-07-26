@@ -162,7 +162,7 @@ def get_nifty500_symbols() -> Tuple[List[str], Dict[str, str]]:
 def get_nifty50_history(period="1y") -> pd.DataFrame:
     print("[2/7] Fetching Nifty 50 benchmark...")
     try:
-        hist = yf.Ticker("^NSEI").history(period=period)
+        hist = imu.yf_history("^NSEI", period=period)
         if hist.empty:
             raise ValueError
         print(f"     {len(hist)} days loaded")
@@ -663,7 +663,7 @@ def check_portfolio(conn):
     rows = []
     for p in open_picks:
         try:
-            hist = yf.Ticker(imu.yahoo_ticker(p["ticker"])).history(period="5d")
+            hist = imu.yf_history(imu.yahoo_ticker(p["ticker"]), period="5d")
             if hist.empty: continue
             current = float(hist["Close"].iloc[-1])
             entry = p["entry_price"]; target = p["target"]; sl = p["stop_loss"]
@@ -675,7 +675,7 @@ def check_portfolio(conn):
 
             # Track max/min since entry for detailed outcome logging
             try:
-                full_hist = yf.Ticker(imu.yahoo_ticker(p["ticker"])).history(start=p["run_date"])
+                full_hist = imu.yf_history(imu.yahoo_ticker(p["ticker"]), start=p["run_date"])
                 max_price = float(full_hist["High"].max()) if not full_hist.empty else current
                 min_price = float(full_hist["Low"].min()) if not full_hist.empty else current
             except Exception:
@@ -801,8 +801,8 @@ def log_market_breadth(conn, symbols: List[str]):
     """Compute and log market breadth to DB."""
     print("     Logging market breadth...")
     try:
-        nifty = yf.Ticker("^NSEI").history(period="2mo")
-        vix = yf.Ticker("^INDIAVIX").history(period="5d")
+        nifty = imu.yf_history("^NSEI", period="2mo")
+        vix = imu.yf_history("^INDIAVIX", period="5d")
         breadth = imu.compute_market_breadth(symbols, min_stocks=50)
         fii, dii = imu.fetch_fii_dii_activity()
 

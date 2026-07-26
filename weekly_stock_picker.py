@@ -189,7 +189,7 @@ def get_nifty50_history(period: str = "1y") -> pd.DataFrame:
     """Nifty 50 index for relative-strength benchmarking."""
     print("[2/6] Fetching Nifty 50 benchmark...")
     try:
-        hist = yf.Ticker("^NSEI").history(period=period)
+        hist = imu.yf_history("^NSEI", period=period)
         if hist.empty:
             raise ValueError
         print(f"     {len(hist)} trading days loaded")
@@ -203,10 +203,10 @@ def get_global_pulse() -> dict:
     """Quick check of global market conditions."""
     pulse = {"sp500_change": 0.0, "vix": 0.0, "warning": ""}
     try:
-        sp = yf.Ticker("^GSPC").history(period="5d")
+        sp = imu.yf_history("^GSPC", period="5d")
         pulse["sp500_change"] = float(sp["Close"].pct_change().iloc[-1] * 100)
 
-        vix = yf.Ticker("^VIX").history(period="5d")
+        vix = imu.yf_history("^VIX", period="5d")
         pulse["vix"] = float(vix["Close"].iloc[-1])
 
         if pulse["sp500_change"] < -2:
@@ -822,7 +822,7 @@ def check_portfolio(conn):
     for p in open_picks:
         ticker = p["ticker"]
         try:
-            hist = yf.Ticker(imu.yahoo_ticker(ticker)).history(period="5d")
+            hist = imu.yf_history(imu.yahoo_ticker(ticker), period="5d")
             if hist.empty:
                 continue
             current = float(hist["Close"].iloc[-1])

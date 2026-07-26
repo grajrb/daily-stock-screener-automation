@@ -101,7 +101,7 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
     for p in open_picks:
         ticker = p["ticker"]
         try:
-            hist = yf.Ticker(imu.yahoo_ticker(ticker)).history(period="5d")
+            hist = imu.yf_history(imu.yahoo_ticker(ticker), period="5d")
             if hist.empty:
                 results.append({"ticker": ticker, "status": "NO DATA"})
                 continue
@@ -118,7 +118,7 @@ def check_open_picks(conn, screener_type: str) -> List[dict]:
 
             # Also get high/low since entry for more detailed tracking
             try:
-                full_hist = yf.Ticker(imu.yahoo_ticker(ticker)).history(start=p["run_date"])
+                full_hist = imu.yf_history(imu.yahoo_ticker(ticker), start=p["run_date"])
                 max_price = float(full_hist["High"].max()) if not full_hist.empty else current
                 min_price = float(full_hist["Low"].min()) if not full_hist.empty else current
             except Exception:
