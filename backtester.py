@@ -453,10 +453,67 @@ def _tighten_from_pure_losses(conn, screener_type: str, bounds: dict) -> Dict[st
     return suggestions
 
 
+def _detect_death_spiral(conn, screener_type: str, bounds: dict) -> bool:
+    """
+    Detect if the learning engine is in a death spiral:
+    params have drifted significantly from defaults with 0% win rate.
+    Returns True if reset is needed.
+    """
+    stats = db.get_performance_stats(conn, screener_type)
+    if stats["total"] < 3:
+        return False  # Not enough data to judge
+
+    win_rate = stats["win_rate"] or 0
+    if win_rate > 0:
+        return False  # Has wins, not a death spiral
+
+    # Check if any params have drifted > 20% from defaults
+    params = db.get_all_algo_params(conn, screener_type)
+    for param_name, current_val in params.items():
+        if param_name not in bounds:
+            continue
+        _, _, default_val = bounds[param_name]
+        if default_val == 0:
+            continue
+        drift_pct = abs(current_val - default_val) / default_val * 100
+        if drift_pct > 20:
+            return True  # Significant drift with 0% win rate = death spiral
+
+    return False
+
+
+def _reset_screener_to_defaults(conn, screener_type: str, bounds: dict) -> List[dict]:
+    """Reset all tuned params for a screener back to defaults."""
+    changes = []
+    params = db.get_all_algo_params(conn, screener_type)
+    for param_name, current_val in params.items():
+        if param_name not in bounds:
+            continue
+        _, _, default_val = bounds[param_name]
+        if abs(current_val - default_val) < 0.01:
+            continue
+        reason = (
+            f"DEATH SPIRAL RESET: 0% win rate with {len(params)} params drifted. "
+            f"Reset from {current_val:.4f} to default {default_val:.4f}"
+        )
+        db.set_algo_param(conn, screener_type, param_name, default_val, default_val, reason)
+        changes.append({
+            "param": param_name,
+            "old": current_val,
+            "new": default_val,
+            "suggested": default_val,
+            "reason": reason,
+        })
+    return changes
+
+
 def learn_from_history(conn) -> dict:
     """
     Main learning function. Analyses closed trades, finds patterns in failures,
     and adjusts parameters for both screeners.
+
+    CRITICAL FIX: Detects death spiral (0% win rate with params drifting from defaults)
+    and resets to defaults instead of continuing to tighten.
 
     Returns a report of what was changed.
     """
@@ -477,17 +534,43 @@ def learn_from_history(conn) -> dict:
         report[screener_type]["total_trades"] = stats["total"]
         report[screener_type]["changes"] = []
 
-        # Run failure analysis
+        # Get bounds for this screener type
+        bounds = WEEKLY_PARAM_BOUNDS if screener_type == "weekly" else SWING_PARAM_BOUNDS
+
+        # CRITICAL FIX: Detect death spiral and reset to defaults
+        if _detect_death_spiral(conn, screener_type, bounds):
+            changes = _reset_screener_to_defaults(conn, screener_type, bounds)
+            if changes:
+                report[screener_type]["status"] = (
+                    f"DEATH SPIRAL DETECTED! Reset {len(changes)} params to defaults. "
+                    "Skipping learning this run to let defaults work."
+                )
+                report[screener_type]["changes"] = changes
+                continue
+            else:
+                report[screener_type]["status"] = "Params already at defaults."
+                continue
+
+        # CRITICAL FIX: When win rate is 0%, do NOT tighten filters.
+        # Tightening based on losing trades when ALL trades are losses
+        # creates a death spiral that makes filters impossibly strict.
+        # Only learn when there's a mix of wins AND losses to compare.
+        if win_rate == 0:
+            # Check if there are any winners at all to compare against
+            winners = db.get_historical_picks(conn, screener_type)
+            winners = [w for w in winners if w["status"] == "TARGET_HIT"]
+            if not winners:
+                report[screener_type]["status"] = (
+                    f"0% win rate ({stats['wins']}/{stats['total']}). "
+                    "No winners to learn from. Skipping tightening to avoid death spiral."
+                )
+                continue
+
+        # Run failure analysis (only runs if there are winners to compare against)
         if screener_type == "weekly":
             suggestions = _analyze_weekly_failures(conn)
-            bounds = WEEKLY_PARAM_BOUNDS
         else:
             suggestions = _analyze_swing_failures(conn)
-            bounds = SWING_PARAM_BOUNDS
-
-        # If zero wins, use pure-loss tightening instead
-        if win_rate == 0 and not suggestions:
-            suggestions = _tighten_from_pure_losses(conn, screener_type, bounds)
 
         if not suggestions:
             report[screener_type]["status"] = "No parameter adjustments needed."
